@@ -2,6 +2,7 @@
 import argparse
 import base64
 import hashlib
+import sys
 import zlib
 from pathlib import Path
 
@@ -34,6 +35,10 @@ def test_fingerprint(candidates):
     return digest.hexdigest()
 
 
+def rank_candidates(candidates):
+    return candidates.sort_values(["search_id", "score", "item_id"], ascending=[True, False, True])
+
+
 def pack_submission(candidates):
     candidates = candidates.sort_values(CANDIDATE_KEY)
     searches = candidates.groupby("search_id", sort=False)
@@ -41,7 +46,7 @@ def pack_submission(candidates):
     candidates["item_position"] = searches.cumcount()
     test_id = test_fingerprint(candidates)
 
-    ranked = candidates.sort_values(["search_id", "score", "item_id"], ascending=[True, False, True])
+    ranked = rank_candidates(candidates)
     in_top = ranked.groupby("search_id", sort=False).cumcount().lt(CUTOFF)
     dtype = INDEX_DTYPES[index_format(group_sizes.max())]
     indices = ranked.loc[in_top, "item_position"].to_numpy(dtype=dtype)
@@ -77,7 +82,7 @@ def main():
     types = {name: "string" for name in CANDIDATE_KEY}
     try:
         keys = pd.read_csv(args.candidates, usecols=CANDIDATE_KEY, dtype=types, keep_default_na=False)
-        scores = pd.read_csv(args.submission, dtype=types, keep_default_na=False, float_precision="round_trip")
+        scores = pd.read_csv(args.submission, dtype=types, keep_default_na=False)
         compact = pack_submission(align_predictions(keys, scores))
         with args.output.open("x", encoding="ascii") as output:
             output.write(compact)
@@ -87,4 +92,6 @@ def main():
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
     main()
