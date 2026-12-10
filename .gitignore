@@ -11,4 +11,6 @@ wheels/
 
 *.gz
 *.csv
+*.txt
 submission-top10.txt
+.text-feature-cache/

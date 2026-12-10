@@ -38,14 +38,18 @@ DISCOUNTS = 1 / np.log2(np.arange(2, CUTOFF + 2))
 LOSS = f"YetiRank:mode=NDCG;top={CUTOFF};dcg_type=Base;dcg_denominator=LogPosition"
 
 
-def read_candidates(path: Path, *, labeled: bool = False) -> pd.DataFrame:
+def read_candidates(path: Path, *, labeled: bool = False, include_text: bool = False) -> pd.DataFrame:
     columns = CANDIDATE_KEY + FEATURES
+    types = INPUT_DTYPES
     if labeled:
         columns += ["day", "target"]
+    if include_text:
+        columns += ["query", "title"]
+        types = {**types, "query": "string", "title": "string"}
     candidates = pd.read_csv(
         path,
         usecols=columns,
-        dtype=INPUT_DTYPES,
+        dtype=types,
         keep_default_na=False,
         na_values={name: ["", "NaN", "nan"] for name in NUMERIC_FEATURES},
     )
@@ -93,10 +97,12 @@ def pctr_scores(data: pd.DataFrame) -> np.ndarray:
     return np.where(np.isfinite(scores), scores, np.finfo(np.float64).min)
 
 
-def fit_ranker(data: pd.DataFrame, iterations: int) -> CatBoostRanker:
+def fit_ranker(
+    data: pd.DataFrame, iterations: int, *, feature_columns: list[str] | None = None
+) -> CatBoostRanker:
     thread_count = min(os.process_cpu_count() or 1, 8)
     pool = Pool(
-        data[FEATURES],
+        data[FEATURES if feature_columns is None else feature_columns],
         label=data["target"],
         group_id=data["search_id"],
         cat_features=CATEGORICAL_FEATURES,
