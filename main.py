@@ -98,7 +98,12 @@ def pctr_scores(data: pd.DataFrame) -> np.ndarray:
 
 
 def fit_ranker(
-    data: pd.DataFrame, iterations: int, *, feature_columns: list[str] | None = None
+    data: pd.DataFrame,
+    iterations: int,
+    *,
+    feature_columns: list[str] | None = None,
+    loss_function: str = LOSS,
+    random_seed: int = 42,
 ) -> CatBoostRanker:
     thread_count = min(os.process_cpu_count() or 1, 8)
     pool = Pool(
@@ -109,11 +114,11 @@ def fit_ranker(
         thread_count=thread_count,
     )
     model = CatBoostRanker(
-        loss_function=LOSS,
+        loss_function=loss_function,
         iterations=iterations,
         depth=6,
         learning_rate=0.1,
-        random_seed=42,
+        random_seed=random_seed,
         thread_count=thread_count,
         allow_writing_files=False,
         verbose=10,
