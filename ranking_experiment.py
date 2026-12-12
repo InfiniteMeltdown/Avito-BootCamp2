@@ -1,4 +1,4 @@
-"""Compare search-relative and word retrieval features on the action-search split."""
+"""Validate ranking features and ensembles, or refit them on searches with actions."""
 
 import argparse
 from pathlib import Path
@@ -33,10 +33,29 @@ MODEL_FEATURES = {
     "relative": BASE + RELATIVE,
     "retrieval": WORD_FEATURES,
     "softmax": WORD_FEATURES,
+    "pairlogit": WORD_FEATURES,
+    "lambdamart": WORD_FEATURES,
+    # Preserve the feature order used to refit experiment #4 in DEPLOY.md.
+    "deployed": FEATURES + [E5] + LEXICAL_COLUMNS,
     "title-prior": WORD_FEATURES + TITLE_PRIORS,
     "neighbors": WORD_FEATURES + TITLE_PRIORS + NEIGHBORS,
 }
-VARIANTS = list(MODEL_FEATURES)
+VARIANTS = ["baseline", "relative", "retrieval", "softmax", "title-prior", "neighbors"]
+EXTRA_RANKERS = ("pairlogit", "lambdamart", "deployed")
+EXTRA_BLENDS = {
+    "blend-pairlogit": ("pairlogit",),
+    "blend-lambdamart": ("lambdamart",),
+    "blend-deployed": ("deployed",),
+    "four-pairlogit": ("deployed", "pairlogit"),
+    "four-lambdamart": ("deployed", "lambdamart"),
+    "five": ("deployed", "pairlogit", "lambdamart"),
+}
+FUSIONS = ["yeti-heavy", "softmax-heavy", "reciprocal", *EXTRA_BLENDS]
+RANKING_LOSSES = {
+    "pairlogit": "PairLogit",
+    "lambdamart": "LambdaMart:metric=NDCG;top=10",
+    "softmax": "QuerySoftMax",
+}
 
 
 def prefix_tokens(text: str) -> list[str]:
@@ -189,8 +208,12 @@ def read_with_e5(path: Path, labeled: bool, device: str) -> pd.DataFrame:
 def prepare(
     train_path: Path, test_path: Path | None, device: str, variants: list[str]
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    needed = {name for variant in variants
-              for name in MODEL_FEATURES["retrieval" if variant == "blend" else variant]}
+    needed = set()
+    for variant in variants:
+        if variant == "blend" or variant in FUSIONS:
+            needed.update(WORD_FEATURES)
+        else:
+            needed.update(MODEL_FEATURES[variant])
     labeled = read_with_e5(train_path, True, device)
     active = labeled.groupby("search_id", sort=False)["target"].transform("max").gt(0)
     if test_path is None:
@@ -239,12 +262,11 @@ def prepare(
 
 def predict_variants(train, candidates, variant, checkpoints, seeds=(42,)):
     features = MODEL_FEATURES[variant]
-    loss = LOSS
+    loss = RANKING_LOSSES.get(variant, LOSS)
     if variant == "softmax":
         gains = train["target"]
         total = gains.groupby(train["search_id"], sort=False).transform("sum")
         train = train.assign(target=gains / total)
-        loss = "QuerySoftMax"
     predictions = {}
     for trees in checkpoints:
         runs = []
@@ -265,17 +287,30 @@ def blend(first, second, searches):
     return (standardized(first, searches) + standardized(second, searches)) / 2
 
 
-def validate(train, holdout, trees, variants, seeds):
-    ideal = ideal_dcg_at_10(holdout)
-    day = holdout.groupby("search_id", sort=False)["day"].max().reindex(ideal.index)
-    last_day = day.max()
-    if day.nunique() < 2:
-        raise ValueError("Selection and final-day evaluation require two scored holdout days.")
-    keys = holdout[CANDIDATE_KEY + ["target"]]
+def fusion_scores(yeti, softmax, searches):
+    """Combine the same two fitted rankers using scores or within-search ranks."""
+    first = standardized(yeti, searches)
+    second = standardized(softmax, searches)
+    ranks = pd.DataFrame({"first": yeti, "second": softmax}, index=searches.index)
+    ranks = ranks.groupby(searches, sort=False).rank(ascending=False, method="average")
+    return {
+        "yeti-heavy": (3 * first + second) / 4,
+        "softmax-heavy": (first + 3 * second) / 4,
+        "reciprocal": (1 / (10 + ranks)).sum(axis=1).to_numpy(),
+    }
+
+
+def extend_blend(base_scores, extras, searches):
+    """Give each component one vote, including both standardized models in #10."""
+    total = 2 * base_scores
+    for scores in extras:
+        total += standardized(scores, searches)
+    return total / (2 + len(extras))
+
+
+def validation_predictions(train, holdout, trees, variants, seeds):
     checkpoints = list(dict.fromkeys([100, trees]))
     predictions = {}
-    baseline = None
-    results = []
     for variant in variants:
         print(f"Evaluating {variant}", flush=True)
         if variant == "blend":
@@ -287,24 +322,73 @@ def validate(train, holdout, trees, variants, seeds):
         if variant in ("retrieval", "softmax"):
             predictions[variant] = scores
         for n, prediction in scores.items():
-            ordered = rank_candidates(keys.assign(score=prediction))
-            per_search = dcg_at_10(ordered).reindex(ideal.index, fill_value=0) / ideal
-            if variant == "baseline" and n == 100:
-                baseline = per_search
-            delta = per_search - baseline
-            selection = per_search[day < last_day].mean()
-            results.append((selection, variant, n))
-            print(f"RESULT {variant} {n} selection={selection:.8f} last={per_search[day == last_day].mean():.8f}"
-                  f" overall={per_search.mean():.8f} delta={delta.mean():+.8f}"
-                  f" paired_se={delta.sem():.8f}", flush=True)
-    _, name, count = max(results)
+            yield variant, n, prediction
+
+
+def fusion_predictions(train, candidates, yeti, softmax, trees, seeds, selected=None):
+    searches = candidates["search_id"]
+    reference = blend(yeti, softmax, searches)
+    yield "blend", trees, reference
+    if selected is None or selected not in EXTRA_BLENDS:
+        for name, scores in fusion_scores(yeti, softmax, searches).items():
+            if selected is None or name == selected:
+                yield name, trees, scores
+        if selected is not None:
+            return
+
+    extras = {}
+    rankers = EXTRA_RANKERS if selected is None else EXTRA_BLENDS[selected]
+    for variant in rankers:
+        extras[variant] = predict_variants(train, candidates, variant, [100], seeds)[100]
+        if selected is None:
+            yield variant, 100, extras[variant]
+    for name, components in EXTRA_BLENDS.items():
+        if selected is None or selected == name:
+            counts = f"{trees}+{trees}" + "+100" * len(components)
+            extra_scores = [extras[variant] for variant in components]
+            yield name, counts, extend_blend(reference, extra_scores, searches)
+
+
+def predict_fusions(train, candidates, trees, seeds, selected=None):
+    yeti = predict_variants(train, candidates, "retrieval", [trees], seeds)[trees]
+    softmax = predict_variants(train, candidates, "softmax", [trees], seeds)[trees]
+    yield from fusion_predictions(train, candidates, yeti, softmax, trees, seeds, selected)
+
+
+def evaluate(holdout, predictions):
+    """Compare every run against the first prediction on exactly the same searches."""
+    ideal = ideal_dcg_at_10(holdout)
+    day = holdout.groupby("search_id", sort=False)["day"].max().reindex(ideal.index)
+    last_day = day.max()
+    if day.nunique() < 2:
+        raise ValueError("Selection and final-day evaluation require two scored holdout days.")
+    keys = holdout[CANDIDATE_KEY + ["target"]]
+    baseline = None
+    results = []
+    for variant, n, prediction in predictions:
+        ordered = rank_candidates(keys.assign(score=prediction))
+        per_search = dcg_at_10(ordered).reindex(ideal.index, fill_value=0) / ideal
+        if baseline is None:
+            baseline = per_search
+        delta = per_search - baseline
+        selection = per_search[day < last_day].mean()
+        results.append((selection, variant, n))
+        print(f"RESULT {variant} {n} selection={selection:.8f} last={per_search[day == last_day].mean():.8f}"
+              f" overall={per_search.mean():.8f} delta={delta.mean():+.8f}"
+              f" paired_se={delta.sem():.8f}", flush=True)
+    _, name, count = max(results, key=lambda result: result[0])
     print(f"Selected on days before {last_day}: {name} with {count} trees", flush=True)
+
+
+def validate(train, holdout, trees, variants, seeds):
+    evaluate(holdout, validation_predictions(train, holdout, trees, variants, seeds))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=["validate", "submit"])
-    parser.add_argument("--variant", choices=[*VARIANTS, "blend"])
+    parser.add_argument("mode", choices=["validate", "compare", "submit"],
+                        help="validate against #4, compare ensembles against #10, or score the test set")
+    parser.add_argument("--variant", choices=[*MODEL_FEATURES, "blend", *FUSIONS])
     parser.add_argument("--trees", type=int, default=300)
     parser.add_argument("--seeds", type=int, nargs="+", default=[42], help="Average predictions across these seeds")
     parser.add_argument("--train", type=Path, default=Path("train.csv.gz"))
@@ -314,7 +398,12 @@ def main():
     args = parser.parse_args()
     if args.trees < 1:
         parser.error("--trees must be positive")
-    if args.mode == "validate":
+    if args.mode == "compare" or (args.mode == "validate" and args.variant in FUSIONS):
+        if args.mode == "compare" and args.variant:
+            parser.error("compare evaluates all fusion variants together")
+        train, holdout = prepare(args.train, None, args.device, ["blend"])
+        evaluate(holdout, predict_fusions(train, holdout, args.trees, args.seeds, args.variant))
+    elif args.mode == "validate":
         variants = [*VARIANTS, "blend"]
         if args.variant == "blend":
             variants = ["baseline", "retrieval", "softmax", "blend"]
@@ -327,10 +416,9 @@ def main():
         if args.output.exists() or not args.output.parent.is_dir():
             parser.error("--output must be a new file in an existing directory")
         train, test = prepare(args.train, args.test, args.device, [args.variant])
-        if args.variant == "blend":
-            first = predict_variants(train, test, "retrieval", [args.trees], args.seeds)[args.trees]
-            second = predict_variants(train, test, "softmax", [args.trees], args.seeds)[args.trees]
-            scores = blend(first, second, test["search_id"])
+        if args.variant == "blend" or args.variant in FUSIONS:
+            predictions = predict_fusions(train, test, args.trees, args.seeds, args.variant)
+            scores = next(values for name, _, values in predictions if name == args.variant)
         else:
             scores = predict_variants(train, test, args.variant, [args.trees], args.seeds)[args.trees]
         write_predictions(test, scores, args.output)
