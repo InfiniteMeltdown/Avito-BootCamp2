@@ -206,7 +206,8 @@ def read_with_e5(path: Path, labeled: bool, device: str) -> pd.DataFrame:
 
 
 def prepare(
-    train_path: Path, test_path: Path | None, device: str, variants: list[str]
+    train_path: Path, test_path: Path | None, device: str, variants: list[str], *,
+    validation_days: int = 3, keep_text: bool = False,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     needed = set()
     for variant in variants:
@@ -217,7 +218,7 @@ def prepare(
     labeled = read_with_e5(train_path, True, device)
     active = labeled.groupby("search_id", sort=False)["target"].transform("max").gt(0)
     if test_path is None:
-        validation, _ = validation_split(labeled, 3)
+        validation, _ = validation_split(labeled, validation_days)
         train = labeled.loc[active & ~validation]
         candidates = labeled.loc[active & validation]
         del labeled
@@ -227,8 +228,9 @@ def prepare(
         candidates = read_with_e5(test_path, False, device)
     text_cols = ["query", "title"]
     pairs = TextPairs.from_candidates(pd.concat([train[text_cols], candidates[text_cols]], ignore_index=True))
-    train = train.drop(columns=text_cols)
-    candidates = candidates.drop(columns=text_cols)
+    if not keep_text:
+        train = train.drop(columns=text_cols)
+        candidates = candidates.drop(columns=text_cols)
     fit_rows = np.arange(len(pairs.query_ids)) < len(train)
     names = LEXICAL_COLUMNS.copy()
     values = lexical_features(pairs, fit_rows)
@@ -355,7 +357,7 @@ def predict_fusions(train, candidates, trees, seeds, selected=None):
     yield from fusion_predictions(train, candidates, yeti, softmax, trees, seeds, selected)
 
 
-def evaluate(holdout, predictions):
+def evaluate(holdout, predictions, *, unit="trees"):
     """Compare every run against the first prediction on exactly the same searches."""
     ideal = ideal_dcg_at_10(holdout)
     day = holdout.groupby("search_id", sort=False)["day"].max().reindex(ideal.index)
@@ -377,7 +379,7 @@ def evaluate(holdout, predictions):
               f" overall={per_search.mean():.8f} delta={delta.mean():+.8f}"
               f" paired_se={delta.sem():.8f}", flush=True)
     _, name, count = max(results, key=lambda result: result[0])
-    print(f"Selected on days before {last_day}: {name} with {count} trees", flush=True)
+    print(f"Selected on days before {last_day}: {name} with {count} {unit}", flush=True)
 
 
 def validate(train, holdout, trees, variants, seeds):
