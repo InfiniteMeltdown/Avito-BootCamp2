@@ -33,7 +33,7 @@ uv run --locked --extra lexical --extra semantic --with torch==2.15.0 python con
 uv run --locked python pack_submission.py submission-7.csv --candidates test.csv.gz --output submission-7-top10.txt
 ```
 
-Скопируйте всё содержимое `submission-7-top10.txt` в поле ответа на Stepik.
+Готово!
 
 ## №6. Одиночный CatBoostRanker с QuerySoftMax
 
@@ -44,7 +44,7 @@ uv run --locked --extra lexical --extra semantic python ranking_experiment.py su
 uv run --locked python pack_submission.py submission-6.csv --candidates test.csv.gz --output submission-6-top10.txt
 ```
 
-Для этого варианта отправьте содержимое `submission-6-top10.txt`.
+Готово!
 
 ## Проверка результата
 
